@@ -63,6 +63,8 @@ Outputs can be bound to any device -- they can even stay on the EP device if you
 
 If you do bind an output to the session's device, it is not guaranteed to be synchronized after `run`, just like `bind_input`. You can force outputs to synchronize immediately using `IoBinding::synchronize_outputs`.
 
+When binding the same pre-allocated output buffer across many runs, pass a [`clone_shallow`](https://docs.rs/ort/latest/ort/value/struct.Value.html#method.clone_shallow) of your cached tensor into each fresh `IoBinding`. Unlike [`Tensor::clone`](https://docs.rs/ort/latest/ort/value/type.Tensor.html), `clone_shallow` shares the same underlying OrtValue and does not copy device memory.
+
 ## Running
 To run a session using an I/O binding, you simply call the session's `run_binding()` function with the created `IoBinding`:
 ```rs
@@ -74,6 +76,45 @@ let outputs = session.run_binding(&binding)?;
 // same `action` we allocated earlier in `bind_output`
 let action: Tensor<f32> = outputs.remove("action").unwrap().downcast()?;
 ```
+
+### In-place runs
+If outputs are already bound to caller-owned device buffers and you do not need `SessionOutputs` returned, prefer [`run_binding_in_place`](https://docs.rs/ort/latest/ort/session/struct.Session.html#method.run_binding_in_place). This skips ONNX Runtime's `GetBoundOutputValues` path, which can allocate when fetching bound outputs through the session allocator on every run.
+
+This only works with [`bind_output`](https://docs.rs/ort/latest/ort/session/struct.IoBinding.html#method.bind_output) (pre-allocated buffers). Do **not** use it with [`bind_output_to_device`](https://docs.rs/ort/latest/ort/session/struct.IoBinding.html#method.bind_output_to_device), which leaves outputs inaccessible without `GetBoundOutputValues`.
+
+```rs
+let mut binding = session.create_binding()?;
+binding.bind_output("action", cached_action.clone_shallow())?;
+session.run_binding_in_place(&binding)?;
+binding.synchronize_outputs()?;
+// read results directly from `cached_action`
+```
+
+This pattern pairs well with [`Tensor::from_raw`](https://docs.rs/ort/latest/ort/value/type.Tensor.html#method.from_raw) for buffers allocated outside of ORT's memory arena (e.g. `cudaMalloc`).
+
+## External device buffers
+[`Tensor::new`](https://docs.rs/ort/latest/ort/value/type.Tensor.html#method.new) allocates through ONNX Runtime's allocator (and typically its device memory arena). For long-running inference loops where arena growth is a concern, you can allocate device memory yourself and wrap it once with [`Tensor::from_raw`](https://docs.rs/ort/latest/ort/value/type.Tensor.html#method.from_raw):
+
+```rs
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+use ort::value::{Shape, Tensor};
+
+let mem_info = MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?;
+// `device_ptr` from cudaMalloc, cudarc, etc.
+let output = unsafe {
+    Tensor::<f32>::from_raw(mem_info, device_ptr, Shape::new([1, 128, 768]))?
+};
+
+// Cache `output`, then bind a clone_shallow() each request:
+let mut binding = session.create_binding()?;
+binding.bind_output("hidden_states", output.clone_shallow())?;
+session.run_binding_in_place(&binding)?;
+binding.synchronize_outputs()?;
+```
+
+[`Tensor::from_raw`](https://docs.rs/ort/latest/ort/value/type.Tensor.html#method.from_raw) never frees the underlying buffer — you must manage allocation and deallocation (e.g. `cudaMalloc` / `cudaFree`) yourself.
+
+For one-shot use inside a single binding, [`TensorRefMut::from_raw`](https://docs.rs/ort/latest/ort/value/type.TensorRefMut.html#method.from_raw) is sufficient and does not require an owned [`Tensor`](https://docs.rs/ort/latest/ort/value/type.Tensor.html).
 
 ## All together
 Here is a more complete example of the I/O binding API in a scenario where I/O performance can be improved significantly. This example features a typical text-to-image diffusion pipeline, using a text encoder like CLIP to create the condition tensor and a UNet for diffusion.

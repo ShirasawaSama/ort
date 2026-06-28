@@ -141,6 +141,49 @@ impl<T: PrimitiveTensorElementType + Debug> Tensor<T> {
 		tensor_from_array(MemoryInfo::default(), shape, ptr.as_ptr().cast(), size_of::<T>(), T::into_tensor_element_type(), guard)
 			.map(|tensor| unsafe { tensor.transmute_type() })
 	}
+
+	/// Creates an owned tensor from a caller-managed buffer.
+	///
+	/// This is the owned counterpart of [`TensorRefMut::from_raw`]. The returned [`Tensor`] wraps the buffer in an
+	/// [`OrtValue`](ort_sys::OrtValue) without copying its contents. Dropping the tensor releases only the OrtValue
+	/// metadata — **the underlying buffer is never freed by `ort`**. You must keep `data` valid until the tensor is
+	/// dropped (or until the last [`Value::clone_shallow`] clone of it is dropped), and you are responsible for
+	/// allocating and freeing external memory (e.g. `cudaMalloc` / `cudaFree`).
+	///
+	/// This is primarily useful for long-lived, pre-allocated device memory used with [`IoBinding`]:
+	/// - Buffers allocated outside of ONNX Runtime's arena (e.g. via `cudaMalloc`) that should not participate in ORT
+	///   memory-pool growth.
+	/// - Output tensors that are bound once and reused across many inferences via [`Session::run_binding_in_place`].
+	///
+	/// For short-lived views (e.g. a single `run` call), prefer [`TensorRefMut::from_raw`] instead.
+	///
+	/// ```
+	/// # use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+	/// # use ort::value::{Shape, Tensor};
+	/// # fn main() -> ort::Result<()> {
+	/// let mut data = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0];
+	/// let mem_info = MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?;
+	///
+	/// let tensor =
+	/// 	unsafe { Tensor::<f32>::from_raw(mem_info, data.as_mut_ptr().cast(), Shape::new([data.len() as i64]))? };
+	///
+	/// let (_, slice) = tensor.extract_tensor();
+	/// assert_eq!(slice, &data);
+	/// # 	Ok(())
+	/// # }
+	/// ```
+	///
+	/// # Safety
+	/// - `data` must point to at least `shape.num_elements()` contiguous elements on the device described by
+	///   `mem_info`.
+	/// - `data` must remain valid for the entire lifetime of the returned tensor (and any [`Value::clone_shallow`]
+	///   clones used with [`IoBinding::bind_output`]).
+	/// - You must free `data` yourself once all tensors/clones referencing it have been dropped; [`Drop`] on [`Tensor`]
+	///   will not call `cudaFree` or deallocate the backing buffer.
+	pub unsafe fn from_raw(mem_info: MemoryInfo, data: *mut c_void, shape: impl Into<Shape>) -> Result<Tensor<T>> {
+		let shape = shape.into();
+		tensor_from_array(mem_info, shape, data, size_of::<T>(), T::into_tensor_element_type(), None).map(|tensor| unsafe { tensor.transmute_type() })
+	}
 }
 
 fn tensor_from_array(
@@ -278,6 +321,9 @@ impl<'a, T: PrimitiveTensorElementType + Debug> TensorRefMut<'a, T> {
 	/// 	)?
 	/// };
 	/// ```
+	///
+	/// For an owned tensor that can be stored and reused across many [`IoBinding`] runs (e.g. wrapping `cudaMalloc`
+	/// memory), see [`Tensor::from_raw`].
 	///
 	/// # Safety
 	/// - The pointer must be valid for the device description provided by `MemoryInfo`.

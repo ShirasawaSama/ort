@@ -426,8 +426,34 @@ impl<Type: ValueTypeMarker + ?Sized> Value<Type> {
 	}
 
 	pub(crate) fn clone_of(value: &Self) -> Self {
+		value.clone_shallow()
+	}
+
+	/// Returns a shallow copy that shares the same underlying [`ort_sys::OrtValue`].
+	///
+	/// No tensor data is copied. Use this when binding the same pre-allocated output buffer to a fresh
+	/// [`IoBinding`] on each inference, while keeping a long-lived [`Tensor`] in your application state:
+	///
+	/// ```
+	/// # use ort::{session::Session, value::Tensor};
+	/// # fn main() -> ort::Result<()> {
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let input = Tensor::from_array(ndarray::Array4::<f32>::zeros((1, 64, 64, 3)))?;
+	/// # let output = Tensor::<f32>::new(&session.allocator(), [1_usize, 128, 128, 3])?;
+	/// let mut binding = session.create_binding()?;
+	/// binding.bind_input(session.inputs()[0].name(), &input)?;
+	/// binding.bind_output(session.outputs()[0].name(), output.clone_shallow())?;
+	/// session.run_binding_in_place(&binding)?;
+	/// binding.synchronize_outputs()?;
+	/// # Ok(())
+	/// # }
+	/// ```
+	///
+	/// Do **not** confuse this with [`Tensor::clone`], which copies tensor contents between devices via an identity
+	/// session.
+	pub fn clone_shallow(&self) -> Self {
 		Self {
-			inner: Arc::clone(&value.inner),
+			inner: Arc::clone(&self.inner),
 			_markers: PhantomData
 		}
 	}

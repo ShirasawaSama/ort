@@ -133,14 +133,21 @@ impl IoBinding {
 
 	/// Bind a session output to a pre-allocated [`Value`].
 	///
-	/// This allows for the pre-allocation and reuse of memory in the session output (see [`Tensor::new`]). Any
-	/// subsequent runs via [`Session::run_binding`] will reuse the same tensor to store the output instead of creating
-	/// a new one each time.
+	/// This allows for the pre-allocation and reuse of memory in the session output (see [`Tensor::new`] and
+	/// [`Tensor::from_raw`]). Any subsequent runs via [`Session::run_binding`] or [`Session::run_binding_in_place`]
+	/// will reuse the same tensor to store the output instead of creating a new one each time.
+	///
+	/// When re-binding the same long-lived buffer to a fresh [`IoBinding`] each run, pass a
+	/// [`Value::clone_shallow`] of the cached tensor rather than [`Tensor::clone`], which copies tensor data between
+	/// devices.
 	///
 	/// The output will be accessible in the value returned by [`Session::run_binding`], under the name specified by
-	/// `name`.
+	/// `name`. When using [`Session::run_binding_in_place`], read results directly from the bound buffer after calling
+	/// [`IoBinding::synchronize_outputs`].
 	///
 	/// [`Tensor::new`]: crate::value::Tensor::new
+	/// [`Tensor::from_raw`]: crate::value::Tensor::from_raw
+	/// [`Value::clone_shallow`]: crate::value::Value::clone_shallow
 	pub fn bind_output<T: ValueTypeMarker + ?Sized, S: Into<String>>(&mut self, name: S, mut ort_value: Value<T>) -> Result<()> {
 		let name: String = name.into();
 		unsafe { self.bind_output_mut(name.as_bytes(), &mut ort_value) }?;
@@ -250,7 +257,7 @@ mod tests {
 	#[test]
 	#[cfg(all(feature = "ndarray", feature = "fetch-models"))]
 	fn test_mnist_input_bound() -> Result<()> {
-		let mut session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
+		let session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
 
 		let array = mnist::get_image();
 
@@ -269,7 +276,7 @@ mod tests {
 	#[test]
 	#[cfg(all(feature = "ndarray", feature = "fetch-models"))]
 	fn test_mnist_input_output_bound() -> Result<()> {
-		let mut session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
+		let session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
 
 		let array = mnist::get_image();
 
@@ -288,8 +295,28 @@ mod tests {
 
 	#[test]
 	#[cfg(all(feature = "ndarray", feature = "fetch-models"))]
+	fn test_mnist_run_binding_in_place() -> Result<()> {
+		let session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
+
+		let array = mnist::get_image();
+		let cached_output = Tensor::from_array(Array2::from_shape_simple_fn((1, 10), || 0.0_f32))?;
+
+		let mut binding = session.create_binding()?;
+		binding.bind_input(session.inputs()[0].name(), &Tensor::from_array(array)?)?;
+		binding.bind_output(session.outputs()[0].name(), cached_output.clone_shallow())?;
+		session.run_binding_in_place(&binding)?;
+		binding.synchronize_outputs()?;
+
+		let probabilities = mnist::extract_probabilities(&cached_output)?;
+		assert_eq!(probabilities[0].0, 5);
+
+		Ok(())
+	}
+
+	#[test]
+	#[cfg(all(feature = "ndarray", feature = "fetch-models"))]
 	fn test_send_iobinding() -> Result<()> {
-		let mut session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
+		let session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
 
 		let array = mnist::get_image();
 
@@ -314,7 +341,7 @@ mod tests {
 	#[test]
 	#[cfg(all(feature = "ndarray", feature = "fetch-models"))]
 	fn test_mnist_clear_binds() -> Result<()> {
-		let mut session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
+		let session = Session::builder()?.commit_from_url(mnist::MODEL_URL)?;
 
 		let array = mnist::get_image();
 

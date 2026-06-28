@@ -352,6 +352,7 @@ mod tests {
 
 	use super::{Shape, SymbolicDimensions, Tensor, TensorElementType};
 	use crate::{
+		AsPointer,
 		memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType},
 		value::{TensorRef, TensorRefMut, ValueType}
 	};
@@ -417,6 +418,24 @@ mod tests {
 		assert_eq!(data, &v);
 
 		assert!(value.try_upgrade().is_err());
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_owned_tensor_from_raw() -> crate::Result<()> {
+		let mut v: Vec<f32> = vec![1., 2., 3., 4., 5.];
+		let mem_info = MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?;
+
+		let tensor = unsafe { Tensor::<f32>::from_raw(mem_info, v.as_mut_ptr().cast(), Shape::new([v.len() as i64]))? };
+		let shallow = tensor.clone_shallow();
+
+		let (shape, data) = tensor.extract_tensor();
+		assert_eq!(&**shape, [v.len() as i64]);
+		assert_eq!(data, &v);
+
+		// Shallow clone shares the same OrtValue pointer.
+		assert_eq!(tensor.ptr(), shallow.ptr());
 
 		Ok(())
 	}

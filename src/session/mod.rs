@@ -351,17 +351,63 @@ impl Session {
 	}
 
 	#[cfg(not(target_arch = "wasm32"))]
-	pub fn run_binding<'b, 's: 'b>(&'s mut self, binding: &'b IoBinding) -> Result<SessionOutputs<'b>> {
+	pub fn run_binding<'b, 's: 'b>(&'s self, binding: &'b IoBinding) -> Result<SessionOutputs<'b>> {
 		self.run_binding_inner(binding, None)
 	}
 
 	#[cfg(not(target_arch = "wasm32"))]
 	pub fn run_binding_with_options<'r, 'b, 's: 'b>(
-		&'s mut self,
+		&'s self,
 		binding: &'b IoBinding,
 		run_options: &'r RunOptions<NoSelectedOutputs>
 	) -> Result<SessionOutputs<'b>> {
 		self.run_binding_inner(binding, Some(run_options))
+	}
+
+	/// Runs inference with a bound [`IoBinding`], writing results directly into the buffers registered with
+	/// [`IoBinding::bind_output`].
+	///
+	/// Unlike [`Session::run_binding`], this method does **not** call [`GetBoundOutputValues`]. It only invokes
+	/// [`RunWithBinding`], which makes it suitable for tight inference loops where outputs are already bound to
+	/// caller-owned device memory and should not be re-fetched through the session allocator each run.
+	///
+	/// This method requires outputs to be pre-bound via [`IoBinding::bind_output`]. Do **not** use it with
+	/// [`IoBinding::bind_output_to_device`], which relies on [`GetBoundOutputValues`] to retrieve ORT-allocated
+	/// buffers.
+	///
+	/// After this returns, call [`IoBinding::synchronize_outputs`] to wait for the execution provider to finish
+	/// writing outputs.
+	///
+	/// ```
+	/// # use ort::{session::Session, value::Tensor};
+	/// # fn main() -> ort::Result<()> {
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let input = Tensor::from_array(ndarray::Array4::<f32>::zeros((1, 64, 64, 3)))?;
+	/// # let output = Tensor::<f32>::new(&session.allocator(), [1_usize, 128, 128, 3])?;
+	/// let mut binding = session.create_binding()?;
+	/// binding.bind_input(session.inputs()[0].name(), &input)?;
+	/// binding.bind_output(session.outputs()[0].name(), output.clone_shallow())?;
+	/// session.run_binding_in_place(&binding)?;
+	/// binding.synchronize_outputs()?;
+	/// # Ok(())
+	/// # }
+	/// ```
+	#[cfg(not(target_arch = "wasm32"))]
+	pub fn run_binding_in_place(&self, binding: &IoBinding) -> Result<()> {
+		self.run_with_binding(binding, None)
+	}
+
+	/// [`Session::run_binding_in_place`] with custom [`RunOptions`].
+	#[cfg(not(target_arch = "wasm32"))]
+	pub fn run_binding_in_place_with_options<'r>(&self, binding: &IoBinding, run_options: &'r RunOptions<NoSelectedOutputs>) -> Result<()> {
+		self.run_with_binding(binding, Some(run_options))
+	}
+
+	#[cfg(not(target_arch = "wasm32"))]
+	fn run_with_binding<'r>(&self, binding: &IoBinding, run_options: Option<&'r RunOptions<NoSelectedOutputs>>) -> Result<()> {
+		let run_options_ptr = if let Some(run_options) = run_options { run_options.ptr() } else { ptr::null() };
+		ortsys![unsafe RunWithBinding(self.inner.ptr().cast_mut(), run_options_ptr, binding.ptr())?];
+		Ok(())
 	}
 
 	#[cfg(not(target_arch = "wasm32"))]
@@ -372,8 +418,7 @@ impl Session {
 	) -> Result<SessionOutputs<'b>> {
 		use crate::util::run_on_drop;
 
-		let run_options_ptr = if let Some(run_options) = run_options { run_options.ptr() } else { ptr::null() };
-		ortsys![unsafe RunWithBinding(self.inner.ptr().cast_mut(), run_options_ptr, binding.ptr())?];
+		self.run_with_binding(binding, run_options)?;
 
 		let mut count = binding.output_values.len();
 		if count > 0 {
